@@ -83,17 +83,16 @@ pub async fn show_status() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn format_time_ago(time: chrono::DateTime<chrono::Utc>) -> String {
-    let now = chrono::Utc::now();
-    let duration = now.signed_duration_since(time);
+fn format_time_ago(time: jiff::Timestamp) -> String {
+    let seconds = crate::time::seconds_since(time);
 
-    if duration.num_seconds() < 60 {
-        format!("{} seconds ago", duration.num_seconds())
-    } else if duration.num_minutes() < 60 {
-        format!("{} minutes ago", duration.num_minutes())
-    } else if duration.num_hours() < 24 {
-        format!("{} hours ago", duration.num_hours())
+    if seconds < 60 {
+        format!("{} seconds ago", seconds)
+    } else if seconds / 60 < 60 {
+        format!("{} minutes ago", seconds / 60)
+    } else if seconds / 3_600 < 24 {
+        format!("{} hours ago", seconds / 3_600)
     } else {
-        format!("{} days ago", duration.num_days())
+        format!("{} days ago", seconds / 86_400)
     }
 }

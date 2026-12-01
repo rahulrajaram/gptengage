@@ -11,6 +11,7 @@ pub mod orchestrator;
 pub mod plugins;
 pub mod session;
 pub mod templates;
+pub mod time;
 pub mod utils;
 
 pub use cli::Cli;
