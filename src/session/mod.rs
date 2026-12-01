@@ -458,4 +458,29 @@ mod tests {
         let turn: Turn = serde_json::from_str(json).unwrap();
         assert!(turn.invocation.is_none());
     }
+
+    #[test]
+    fn legacy_session_json_keeps_its_wire_format() {
+        let json = r#"{
+            "name": "legacy",
+            "cli": "claude",
+            "topic": "topic",
+            "created_at": "2026-09-06T00:00:00Z",
+            "last_interaction": "2026-09-06T00:00:00.123400Z",
+            "turns": [
+                {
+                    "role": "assistant",
+                    "content": "hi",
+                    "timestamp": "2026-09-06T00:00:00.123456789Z"
+                }
+            ]
+        }"#;
+
+        let session: Session = serde_json::from_str(json).unwrap();
+        let reserialized = serde_json::to_string(&session).unwrap();
+
+        assert!(reserialized.contains(r#""created_at":"2026-09-06T00:00:00Z""#));
+        assert!(reserialized.contains(r#""last_interaction":"2026-09-06T00:00:00.123400Z""#));
+        assert!(reserialized.contains(r#""timestamp":"2026-09-06T00:00:00.123456789Z""#));
+    }
 }
