@@ -132,7 +132,7 @@ gptengage status
 Output:
 
 ```
-GPT Engage v1.2.1
+GPT Engage v1.3.0
 
 Detected CLIs:
   ✓ claude (Claude Code)
@@ -995,7 +995,7 @@ Output structure:
 
 ```json
 {
-  "gptengage_version": "1.2.1",
+  "gptengage_version": "1.3.0",
   "topic": "Should we use Rust?",
   "rounds": [
     [
