@@ -40,11 +40,11 @@ pub async fn show_session(name: String) -> anyhow::Result<()> {
     println!("Topic: {}", session.topic);
     println!(
         "Created: {}",
-        session.created_at.format("%Y-%m-%d %H:%M:%S UTC")
+        session.created_at.strftime("%Y-%m-%d %H:%M:%S UTC")
     );
     println!(
         "Last interaction: {}",
-        session.last_interaction.format("%Y-%m-%d %H:%M:%S UTC")
+        session.last_interaction.strftime("%Y-%m-%d %H:%M:%S UTC")
     );
     println!("Turns: {}", session.turns.len());
     println!();
@@ -114,17 +114,16 @@ pub async fn end_session(name: Option<String>, all: bool) -> anyhow::Result<()> 
     Ok(())
 }
 
-fn format_time_ago(time: chrono::DateTime<chrono::Utc>) -> String {
-    let now = chrono::Utc::now();
-    let duration = now.signed_duration_since(time);
+fn format_time_ago(time: jiff::Timestamp) -> String {
+    let seconds = crate::time::seconds_since(time);
 
-    if duration.num_seconds() < 60 {
-        format!("{}s ago", duration.num_seconds())
-    } else if duration.num_minutes() < 60 {
-        format!("{}m ago", duration.num_minutes())
-    } else if duration.num_hours() < 24 {
-        format!("{}h ago", duration.num_hours())
+    if seconds < 60 {
+        format!("{}s ago", seconds)
+    } else if seconds / 60 < 60 {
+        format!("{}m ago", seconds / 60)
+    } else if seconds / 3_600 < 24 {
+        format!("{}h ago", seconds / 3_600)
     } else {
-        format!("{}d ago", duration.num_days())
+        format!("{}d ago", seconds / 86_400)
     }
 }

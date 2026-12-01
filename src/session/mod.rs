@@ -1,7 +1,7 @@
 //! Session management - Store and manage conversation history
 
 use anyhow::Result;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -10,8 +10,10 @@ pub struct Session {
     pub name: String,
     pub cli: String,
     pub topic: String,
-    pub created_at: DateTime<Utc>,
-    pub last_interaction: DateTime<Utc>,
+    #[serde(with = "crate::time::rfc3339")]
+    pub created_at: Timestamp,
+    #[serde(with = "crate::time::rfc3339")]
+    pub last_interaction: Timestamp,
     pub turns: Vec<Turn>,
 }
 
@@ -19,7 +21,8 @@ pub struct Session {
 pub struct Turn {
     pub role: String, // "user" or "assistant"
     pub content: String,
-    pub timestamp: DateTime<Utc>,
+    #[serde(with = "crate::time::rfc3339")]
+    pub timestamp: Timestamp,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invocation: Option<crate::invokers::InvocationReport>,
 }
@@ -64,7 +67,7 @@ impl SessionManager {
     /// Create a new session
     pub fn create_session(&self, name: String, cli: String, topic: String) -> Result<Session> {
         Self::validate_name(&name)?;
-        let now = Utc::now();
+        let now = crate::time::now();
         Ok(Session {
             name,
             cli,
@@ -138,11 +141,11 @@ impl SessionManager {
         let turn = Turn {
             role,
             content,
-            timestamp: Utc::now(),
+            timestamp: crate::time::now(),
             invocation: None,
         };
         session.turns.push(turn);
-        session.last_interaction = Utc::now();
+        session.last_interaction = crate::time::now();
     }
 
     /// Preserve transport failures without treating them as assistant answers.
@@ -163,11 +166,11 @@ impl SessionManager {
             } else {
                 String::new()
             },
-            timestamp: Utc::now(),
+            timestamp: crate::time::now(),
             invocation: Some(report),
         };
         session.turns.push(turn);
-        session.last_interaction = Utc::now();
+        session.last_interaction = crate::time::now();
     }
 
     /// Build prompt with session history injected
@@ -206,7 +209,7 @@ pub struct SessionSummary {
     pub name: String,
     pub cli: String,
     pub topic: String,
-    pub last_interaction: DateTime<Utc>,
+    pub last_interaction: Timestamp,
 }
 
 #[cfg(test)]
@@ -389,7 +392,7 @@ mod tests {
 
     #[test]
     fn test_session_serialization() {
-        let now = Utc::now();
+        let now = crate::time::now();
         let session = Session {
             name: "test".to_string(),
             cli: "claude".to_string(),
@@ -454,5 +457,30 @@ mod tests {
         let json = r#"{"role":"assistant","content":"hi","timestamp":"2026-09-06T00:00:00Z"}"#;
         let turn: Turn = serde_json::from_str(json).unwrap();
         assert!(turn.invocation.is_none());
+    }
+
+    #[test]
+    fn legacy_session_json_keeps_its_wire_format() {
+        let json = r#"{
+            "name": "legacy",
+            "cli": "claude",
+            "topic": "topic",
+            "created_at": "2026-09-06T00:00:00Z",
+            "last_interaction": "2026-09-06T00:00:00.123400Z",
+            "turns": [
+                {
+                    "role": "assistant",
+                    "content": "hi",
+                    "timestamp": "2026-09-06T00:00:00.123456789Z"
+                }
+            ]
+        }"#;
+
+        let session: Session = serde_json::from_str(json).unwrap();
+        let reserialized = serde_json::to_string(&session).unwrap();
+
+        assert!(reserialized.contains(r#""created_at":"2026-09-06T00:00:00Z""#));
+        assert!(reserialized.contains(r#""last_interaction":"2026-09-06T00:00:00.123400Z""#));
+        assert!(reserialized.contains(r#""timestamp":"2026-09-06T00:00:00.123456789Z""#));
     }
 }
