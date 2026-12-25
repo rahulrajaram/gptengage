@@ -59,6 +59,30 @@ pub mod rfc3339 {
     }
 }
 
+/// Serde adapter for optional RFC 3339 fields using the chrono-compatible wire format.
+pub mod rfc3339_opt {
+    use super::*;
+
+    pub fn serialize<S>(timestamp: &Option<Timestamp>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match timestamp {
+            Some(ts) => serializer.serialize_some(&to_rfc3339(*ts)),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<Timestamp>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = Option::<String>::deserialize(deserializer)?;
+        raw.map(|s| s.parse::<Timestamp>().map_err(serde::de::Error::custom))
+            .transpose()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

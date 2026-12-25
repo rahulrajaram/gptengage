@@ -51,6 +51,17 @@ impl TreeRenderer {
             self.render_l1_node(idea, is_last, w)?;
         }
 
+        if !result.errors.is_empty() {
+            writeln!(w, "Errors:")?;
+            for err in &result.errors {
+                writeln!(
+                    w,
+                    "  [L{} parent={}] {}",
+                    err.level, err.parent_id, err.error
+                )?;
+            }
+        }
+
         // Reset all attributes at the end
         if self.color_mode != ColorMode::None {
             write!(w, "{}", crossterm::style::SetAttribute(Attribute::Reset))?;
@@ -112,13 +123,13 @@ impl TreeRenderer {
         let deviation = format!("↳ {}", node.deviation_rationale);
         self.render_wrapped_line(continuation, &deviation, true, false, w)?;
 
-        // Children (L2 nodes)
+        // Children (L2+ nodes, rendered recursively)
         if !node.children.is_empty() {
             writeln!(w)?;
             let child_count = node.children.len();
             for (j, child) in node.children.iter().enumerate() {
                 let child_is_last = j == child_count - 1;
-                self.render_l2_node(child, child_is_last, continuation, w)?;
+                self.render_child_node(child, child_is_last, continuation, w)?;
             }
         }
 
@@ -128,8 +139,8 @@ impl TreeRenderer {
         Ok(())
     }
 
-    /// Render an L2 node
-    fn render_l2_node(
+    /// Render a descendant node (depth >= 2) recursively so depth 3-5 trees are complete.
+    fn render_child_node(
         &self,
         node: &IdeaNode,
         is_last: bool,
@@ -139,23 +150,26 @@ impl TreeRenderer {
         let connector = if is_last { "└── " } else { "├── " };
         let continuation = if is_last { "    " } else { "│   " };
 
-        // Build the full prefix for this L2 node
         let prefix = format!("{}{}", parent_prefix, connector);
         let cont_prefix = format!("{}{}", parent_prefix, continuation);
 
-        // Header line
         let header_text = format!("{}  {}", node.id, node.title);
         self.render_node_header(&prefix, &header_text, false, w)?;
 
-        // Axis + description
         let axis_desc = format!("{} · {}", node.axis, node.description);
         self.render_wrapped_line(&cont_prefix, &axis_desc, false, true, w)?;
 
-        // Deviation rationale
         let deviation = format!("↳ {}", node.deviation_rationale);
         self.render_wrapped_line(&cont_prefix, &deviation, true, false, w)?;
 
-        // Blank line between L2 nodes (except the last one)
+        if !node.children.is_empty() {
+            let child_count = node.children.len();
+            for (j, child) in node.children.iter().enumerate() {
+                let child_is_last = j == child_count - 1;
+                self.render_child_node(child, child_is_last, &cont_prefix, w)?;
+            }
+        }
+
         if !is_last {
             self.render_connector_line(&cont_prefix, w)?;
         }
@@ -253,12 +267,13 @@ impl TreeRenderer {
                 styled_dim(text, self.palette.axis_fg, self.palette.dim)
             )?;
         } else if has_axis {
-            // Split at " · " to color axis label separately
-            if let Some(dot_pos) = text.find(" · ") {
+            // Split at " · " to color axis label separately (note: " · " is 4 UTF-8 bytes)
+            let sep = " · ";
+            if let Some(dot_pos) = text.find(sep) {
                 let axis_part = &text[..dot_pos];
-                let desc_part = &text[dot_pos + 5..]; // skip " · "
+                let desc_part = &text[dot_pos + sep.len()..];
                 write!(w, "{}", styled_axis(axis_part, self.palette.axis_fg))?;
-                write!(w, "{}", styled_axis(" · ", self.palette.axis_fg))?;
+                write!(w, "{}", styled_axis(sep, self.palette.axis_fg))?;
                 writeln!(w, "{}", styled_body(desc_part, self.palette.body_fg))?;
             } else {
                 writeln!(w, "{}", styled_body(text, self.palette.body_fg))?;
@@ -406,6 +421,7 @@ mod tests {
                     children: vec![],
                 },
             ],
+            errors: vec![],
         }
     }
 
@@ -523,6 +539,7 @@ mod tests {
             seed: "Test".to_string(),
             sigma: 0.5,
             ideas: vec![],
+            errors: vec![],
         };
         let mut buf = Vec::new();
         let renderer = TreeRenderer::with_width(ColorMode::None, 80);
@@ -544,12 +561,51 @@ mod tests {
                 deviation_rationale: "Rationale".to_string(),
                 children: vec![],
             }],
+            errors: vec![],
         };
         let mut buf = Vec::new();
         let renderer = TreeRenderer::with_width(ColorMode::None, 80);
         renderer.render(&result, &mut buf).unwrap();
         let output = String::from_utf8(buf).unwrap();
         assert!(output.contains("└── A  Only"));
+    }
+
+    #[test]
+    fn test_render_depth_3_and_utf8_truecolor() {
+        let result = IdeationResult {
+            seed: "Seed".into(),
+            sigma: 0.0,
+            ideas: vec![IdeaNode {
+                id: "A".into(),
+                title: "L1".into(),
+                description: "Desc".into(),
+                axis: "αβγ".into(),
+                deviation_rationale: "R".into(),
+                children: vec![IdeaNode {
+                    id: "A.1".into(),
+                    title: "L2".into(),
+                    description: "Desc2".into(),
+                    axis: "δ".into(),
+                    deviation_rationale: "R2".into(),
+                    children: vec![IdeaNode {
+                        id: "A.1.1".into(),
+                        title: "L3".into(),
+                        description: "Desc3".into(),
+                        axis: "ε".into(),
+                        deviation_rationale: "R3".into(),
+                        children: vec![],
+                    }],
+                }],
+            }],
+            errors: vec![],
+        };
+        let mut buf = Vec::new();
+        TreeRenderer::with_width(ColorMode::Truecolor, 100)
+            .render(&result, &mut buf)
+            .unwrap();
+        let out = String::from_utf8(buf).unwrap();
+        assert!(out.contains("A.1.1"));
+        assert!(out.contains("L3"));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Generate agent definitions command
 
-use crate::invokers::{AccessMode, ClaudeInvoker, CodexInvoker, GeminiInvoker, Invoker};
+use crate::invokers::{get_invoker, AccessMode};
 use crate::orchestrator::{AgentDefinition, AgentFile};
 
 /// Generate agent definitions for debate participants
@@ -23,18 +23,13 @@ pub async fn run_generate_agents(
         return Err(anyhow::anyhow!("No roles specified"));
     }
 
-    // Select the invoker
-    let invoker: Box<dyn Invoker> = match use_cli.to_lowercase().as_str() {
-        "claude" => Box::new(ClaudeInvoker::new()),
-        "codex" => Box::new(CodexInvoker::new()),
-        "gemini" => Box::new(GeminiInvoker::new()),
-        _ => {
-            return Err(anyhow::anyhow!(
-                "Unknown CLI '{}'. Use 'claude', 'codex', or 'gemini'",
-                use_cli
-            ))
-        }
-    };
+    // Select the invoker (built-in or plugin)
+    let invoker = get_invoker(&use_cli).ok_or_else(|| {
+        anyhow::anyhow!(
+            "Unknown CLI '{}'. Use a built-in CLI (claude, codex, agy, opencode, pi) or an installed plugin.",
+            use_cli
+        )
+    })?;
 
     if !invoker.is_available() {
         return Err(anyhow::anyhow!(
@@ -104,7 +99,7 @@ Topic: "{}"
 Create exactly {} agent definition(s), one for each of these roles: {}
 
 For each agent, provide a JSON object with these fields:
-- "cli": The CLI to use (choose between "claude", "codex", or "gemini" - distribute evenly)
+- "cli": The CLI to use (choose between "claude", "codex", "agy", "opencode", or "pi" - distribute evenly)
 - "persona": The role name (e.g., "CEO", "Principal Architect")
 - "instructions": Detailed instructions (2-4 sentences) on how this role should approach the debate, what to prioritize, and their communication style
 - "expertise": Array of 3-5 expertise areas relevant to this role

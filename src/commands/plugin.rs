@@ -1,7 +1,16 @@
 //! Plugin command - Manage CLI plugins
 
+use crate::cli::PluginCommands;
 use crate::invokers::base::command_exists;
 use crate::plugins::PluginManager;
+
+/// Execute a `gptengage plugin` subcommand.
+pub async fn run_plugin(cmd: PluginCommands) -> anyhow::Result<()> {
+    match cmd {
+        PluginCommands::List => list_plugins().await,
+        PluginCommands::Validate { path } => validate_plugin(path).await,
+    }
+}
 
 /// List all installed plugins
 pub async fn list_plugins() -> anyhow::Result<()> {

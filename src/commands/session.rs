@@ -1,6 +1,17 @@
 //! Session management commands
 
+use crate::cli::SessionCommands;
 use crate::session::SessionManager;
+use crate::utils::time::format_time_ago;
+
+/// Execute a `gptengage session` subcommand.
+pub async fn run_session(cmd: SessionCommands) -> anyhow::Result<()> {
+    match cmd {
+        SessionCommands::List => list_sessions().await,
+        SessionCommands::Show { name } => show_session(name).await,
+        SessionCommands::End { name, all } => end_session(name, all).await,
+    }
+}
 
 /// List all active sessions
 pub async fn list_sessions() -> anyhow::Result<()> {
@@ -17,7 +28,7 @@ pub async fn list_sessions() -> anyhow::Result<()> {
     println!("├──────────────┼────────┼─────────────────────────┼──────────────┤");
 
     for session in sessions {
-        let time_ago = format_time_ago(session.last_interaction);
+        let time_ago = format_time_ago(session.last_interaction, true);
         // Use chars().take() for UTF-8 safe truncation
         let truncated_topic: String = session.topic.chars().take(23).collect();
         println!(
@@ -64,15 +75,17 @@ pub async fn show_session(name: String) -> anyhow::Result<()> {
         );
         println!("│                                                             │");
 
-        // Word wrap content
+        // Char-safe word wrap (57 chars) avoids panics on multi-byte UTF-8.
         for line in turn.content.lines() {
-            let mut current = line.to_string();
-            while current.len() > 58 {
-                let (chunk, rest) = current.split_at(58);
-                println!("│ {} │", chunk);
-                current = rest.to_string();
+            if line.is_empty() {
+                println!("│ {:<57} │", "");
+                continue;
             }
-            println!("│ {:<57} │", current);
+            let chars: Vec<char> = line.chars().collect();
+            for chunk in chars.chunks(57) {
+                let s: String = chunk.iter().collect();
+                println!("│ {:<57} │", s);
+            }
         }
         println!("│                                                             │");
     }
@@ -112,18 +125,4 @@ pub async fn end_session(name: Option<String>, all: bool) -> anyhow::Result<()> 
     }
 
     Ok(())
-}
-
-fn format_time_ago(time: jiff::Timestamp) -> String {
-    let seconds = crate::time::seconds_since(time);
-
-    if seconds < 60 {
-        format!("{}s ago", seconds)
-    } else if seconds / 60 < 60 {
-        format!("{}m ago", seconds / 60)
-    } else if seconds / 3_600 < 24 {
-        format!("{}h ago", seconds / 3_600)
-    } else {
-        format!("{}d ago", seconds / 86_400)
-    }
 }

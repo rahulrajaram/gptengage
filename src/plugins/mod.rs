@@ -41,6 +41,9 @@ pub struct InvokeConfig {
     pub prompt_arg: Option<String>,
     /// Argument flag for model selection (e.g., "--model")
     pub model_arg: Option<String>,
+    /// Optional argument flag for reasoning/thinking effort (e.g., "--effort")
+    #[serde(default)]
+    pub effort_arg: Option<String>,
 }
 
 /// How the prompt is passed to the CLI
@@ -118,8 +121,14 @@ impl PluginManager {
 
             if path.extension().map(|e| e == "toml").unwrap_or(false) {
                 match self.load_plugin_file(&path) {
-                    Ok(config) => {
+                    Ok(Some(config)) => {
                         self.plugins.insert(config.plugin.name.clone(), config);
+                    }
+                    Ok(None) => {
+                        eprintln!(
+                            "Warning: Skipping plugin {} because its name shadows a built-in CLI",
+                            path.display()
+                        );
                     }
                     Err(e) => {
                         eprintln!("Warning: Failed to load plugin {}: {}", path.display(), e);
@@ -131,17 +140,22 @@ impl PluginManager {
         Ok(())
     }
 
-    /// Load a single plugin from a TOML file
-    fn load_plugin_file(&self, path: &PathBuf) -> Result<PluginConfig> {
+    /// Load a single plugin from a TOML file. Returns `Ok(None)` when the plugin
+    /// name shadows a built-in CLI (preserving the user's file untouched).
+    fn load_plugin_file(&self, path: &PathBuf) -> Result<Option<PluginConfig>> {
         let content = std::fs::read_to_string(path)
             .with_context(|| format!("Failed to read plugin file: {}", path.display()))?;
 
         let config: PluginConfig = toml::from_str(&content)
             .with_context(|| format!("Failed to parse plugin file: {}", path.display()))?;
 
+        if crate::invokers::BuiltinCli::from_name(&config.plugin.name).is_some() {
+            return Ok(None);
+        }
+
         self.validate_plugin(&config)?;
 
-        Ok(config)
+        Ok(Some(config))
     }
 
     /// Validate a plugin configuration
@@ -154,9 +168,7 @@ impl PluginManager {
             anyhow::bail!("Plugin command cannot be empty");
         }
 
-        // Ensure name doesn't conflict with built-in CLIs
-        let reserved = ["claude", "codex", "gemini"];
-        if reserved.contains(&config.plugin.name.to_lowercase().as_str()) {
+        if crate::invokers::BuiltinCli::from_name(&config.plugin.name).is_some() {
             anyhow::bail!(
                 "Plugin name '{}' conflicts with built-in CLI",
                 config.plugin.name
@@ -197,6 +209,13 @@ impl PluginManager {
 
         if config.plugin.command.is_empty() {
             anyhow::bail!("Plugin command cannot be empty");
+        }
+
+        if crate::invokers::BuiltinCli::from_name(&config.plugin.name).is_some() {
+            anyhow::bail!(
+                "Plugin name '{}' conflicts with built-in CLI (loaded plugins with built-in names are skipped)",
+                config.plugin.name
+            );
         }
 
         Ok(config)

@@ -1,6 +1,15 @@
 //! Template command - Manage debate templates
 
+use crate::cli::TemplateCommands;
 use crate::templates::TemplateManager;
+
+/// Execute a `gptengage template` subcommand.
+pub async fn run_template(cmd: TemplateCommands) -> anyhow::Result<()> {
+    match cmd {
+        TemplateCommands::List => list_templates().await,
+        TemplateCommands::Show { name } => show_template(name).await,
+    }
+}
 
 /// List all available templates
 pub async fn list_templates() -> anyhow::Result<()> {

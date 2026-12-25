@@ -1,6 +1,10 @@
 //! Debate orchestration - Run multi-round debates
 
-use crate::invokers::{get_invoker, AccessMode, InvocationOutcome, InvocationReport};
+use crate::config::ConfigManager;
+use crate::invokers::{
+    get_invoker_with_config, AccessMode, EffortLevel, InvocationOutcome, InvocationReport,
+    InvocationRequest,
+};
 use serde::{Deserialize, Serialize};
 use tokio::task;
 
@@ -50,8 +54,14 @@ impl AgentDefinition {
         Participant {
             cli: self.cli.clone(),
             model: self.model.clone(),
+            effort: None,
+            provider: None,
+            access_mode: None,
             persona: Some(self.persona.clone()),
             agent_definition: Some(self.clone()),
+            model_source: None,
+            effort_source: None,
+            timeout: None,
         }
     }
 }
@@ -117,9 +127,21 @@ pub struct Participant {
     pub cli: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<EffortLevel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_mode: Option<AccessMode>,
     pub persona: Option<String>,
     #[serde(skip)]
     pub agent_definition: Option<AgentDefinition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<u64>,
 }
 
 impl Participant {
@@ -127,8 +149,14 @@ impl Participant {
         Self {
             cli,
             model: None,
+            effort: None,
+            provider: None,
+            access_mode: None,
             persona,
             agent_definition: None,
+            model_source: None,
+            effort_source: None,
+            timeout: None,
         }
     }
 
@@ -136,19 +164,29 @@ impl Participant {
         Self {
             cli,
             model,
+            effort: None,
+            provider: None,
+            access_mode: None,
             persona,
             agent_definition: None,
+            model_source: None,
+            effort_source: None,
+            timeout: None,
         }
     }
 
     pub fn display_name(&self) -> String {
-        let cli_with_model = match &self.model {
+        let mut label = match &self.model {
             Some(m) => format!("{}:{}", self.cli, m),
             None => self.cli.clone(),
         };
+        if let Some(e) = self.effort {
+            label.push('@');
+            label.push_str(e.as_str());
+        }
         match &self.persona {
-            Some(p) => format!("{} ({})", cli_with_model, p),
-            None => cli_with_model,
+            Some(p) => format!("{} ({})", label, p),
+            None => label,
         }
     }
 
@@ -249,6 +287,117 @@ fn round_response(participant: &Participant, report: InvocationReport) -> RoundR
     }
 }
 
+fn build_round_context(
+    topic: &str,
+    round: usize,
+    previous_round: Option<&[RoundResponse]>,
+) -> String {
+    let mut base_context = format!("Topic: {}\n\nRound {}\n\n", topic, round);
+    if let Some(prev_round) = previous_round {
+        base_context.push_str("Previous responses:\n");
+        for response in prev_round.iter().filter(|response| {
+            response
+                .invocation
+                .as_ref()
+                .is_none_or(InvocationReport::is_success)
+        }) {
+            base_context.push_str(&format!(
+                "{}: {}\n\n",
+                response.display_name(),
+                response.response
+            ));
+        }
+    }
+    base_context.push_str("Please provide your perspective on this topic.");
+    base_context
+}
+
+async fn run_round(
+    participants: &[Participant],
+    base_context: &str,
+    timeout: u64,
+    access_mode: AccessMode,
+) -> Vec<RoundResponse> {
+    let config = ConfigManager::new().unwrap_or_else(|e| {
+        eprintln!("Warning: failed to load config.toml: {e}");
+        ConfigManager::default()
+    });
+    let tasks: Vec<_> = participants
+        .iter()
+        .map(|participant| {
+            let participant_clone = participant.clone();
+            let ctx = participant_clone.build_prompt_with_persona(base_context);
+            let cfg = config.clone();
+            task::spawn(async move {
+                let effective_access = participant_clone.access_mode.unwrap_or(access_mode);
+                let report = match get_invoker_with_config(&participant_clone.cli, &cfg) {
+                    Some(invoker) => {
+                        let req = InvocationRequest {
+                            prompt: &ctx,
+                            timeout: participant_clone.timeout.unwrap_or(timeout),
+                            access_mode: effective_access,
+                            model: participant_clone.model.as_deref(),
+                            effort: participant_clone.effort,
+                            provider: participant_clone.provider.as_deref(),
+                            images: &[],
+                            json_schema: None,
+                            model_source: participant_clone
+                                .model_source
+                                .as_deref()
+                                .or_else(|| participant_clone.model.as_deref().map(|_| "explicit")),
+                            effort_source: participant_clone
+                                .effort_source
+                                .as_deref()
+                                .or_else(|| participant_clone.effort.map(|_| "explicit")),
+                        };
+                        invoker.invoke_request(&req).await
+                    }
+                    None => InvocationReport {
+                        outcome: InvocationOutcome::Rejected,
+                        diagnostic: Some(format!("Unknown CLI '{}'", participant_clone.cli)),
+                        ..InvocationReport::unknown(
+                            &participant_clone.cli,
+                            participant_clone.model.as_deref(),
+                            effective_access,
+                        )
+                    },
+                };
+                round_response(&participant_clone, report)
+            })
+        })
+        .collect();
+
+    futures::future::join_all(tasks)
+        .await
+        .into_iter()
+        .zip(participants)
+        .map(|(result, participant)| match result {
+            Ok(response) => response,
+            Err(error) => round_response(
+                participant,
+                InvocationReport {
+                    outcome: InvocationOutcome::Failed,
+                    diagnostic: Some(format!("Invocation task failed: {error}")),
+                    ..InvocationReport::unknown(
+                        &participant.cli,
+                        participant.model.as_deref(),
+                        participant.access_mode.unwrap_or(access_mode),
+                    )
+                },
+            ),
+        })
+        .collect()
+}
+
+fn round_all_failed(responses: &[RoundResponse]) -> bool {
+    responses.iter().all(|response| {
+        response
+            .invocation
+            .as_ref()
+            .is_some_and(|report| !report.is_success())
+    })
+}
+
 impl DebateOrchestrator {
     /// Run a debate with specific participants
     pub async fn run_debate_with_participants(
@@ -263,96 +412,17 @@ impl DebateOrchestrator {
         }
 
         let mut rounds: Vec<Vec<RoundResponse>> = Vec::new();
-
         for round in 1..=num_rounds {
             eprintln!("Running round {} of {}...", round, num_rounds);
-
-            // Build base context for this round
-            let mut base_context = format!("Topic: {}\n\nRound {}\n\n", topic, round);
-
-            if round > 1 {
-                if let Some(prev_round) = rounds.last() {
-                    base_context.push_str("Previous responses:\n");
-                    for response in prev_round.iter().filter(|response| {
-                        response
-                            .invocation
-                            .as_ref()
-                            .is_none_or(InvocationReport::is_success)
-                    }) {
-                        base_context.push_str(&format!(
-                            "{}: {}\n\n",
-                            response.display_name(),
-                            response.response
-                        ));
-                    }
-                }
-            }
-
-            base_context.push_str("Please provide your perspective on this topic.");
-
-            // Spawn tasks for all participants in parallel
-            let mut tasks = Vec::new();
-
-            for participant in &participants {
-                let participant_clone = participant.clone();
-                let ctx = participant_clone.build_prompt_with_persona(&base_context);
-
-                let task = task::spawn(async move {
-                    let report = match get_invoker(&participant_clone.cli) {
-                        Some(invoker) => {
-                            invoker
-                                .invoke_report(
-                                    &ctx,
-                                    timeout,
-                                    access_mode,
-                                    participant_clone.model.as_deref(),
-                                )
-                                .await
-                        }
-                        None => InvocationReport {
-                            outcome: InvocationOutcome::Rejected,
-                            diagnostic: Some(format!("Unknown CLI '{}'", participant_clone.cli)),
-                            ..InvocationReport::unknown(
-                                &participant_clone.cli,
-                                participant_clone.model.as_deref(),
-                                access_mode,
-                            )
-                        },
-                    };
-                    round_response(&participant_clone, report)
-                });
-
-                tasks.push(task);
-            }
-
-            // Wait for all tasks to complete
-            let results = futures::future::join_all(tasks).await;
-
-            let round_responses: Vec<RoundResponse> = results
-                .into_iter()
-                .zip(&participants)
-                .map(|(result, participant)| match result {
-                    Ok(response) => response,
-                    Err(error) => round_response(
-                        participant,
-                        InvocationReport {
-                            outcome: InvocationOutcome::Failed,
-                            diagnostic: Some(format!("Invocation task failed: {error}")),
-                            ..InvocationReport::unknown(
-                                &participant.cli,
-                                participant.model.as_deref(),
-                                access_mode,
-                            )
-                        },
-                    ),
-                })
-                .collect();
-            let all_failed = round_responses.iter().all(|response| {
-                response
-                    .invocation
-                    .as_ref()
-                    .is_some_and(|report| !report.is_success())
-            });
+            let previous = if round > 1 {
+                rounds.last().map(Vec::as_slice)
+            } else {
+                None
+            };
+            let base_context = build_round_context(topic, round, previous);
+            let round_responses =
+                run_round(&participants, &base_context, timeout, access_mode).await;
+            let all_failed = round_all_failed(&round_responses);
             rounds.push(round_responses);
             if all_failed {
                 break;
@@ -371,6 +441,28 @@ impl DebateOrchestrator {
     pub async fn generate_synthesis(
         result: &DebateResult,
         synthesizer_cli: &str,
+        timeout: u64,
+        access_mode: AccessMode,
+    ) -> anyhow::Result<Synthesis> {
+        Self::generate_synthesis_with_options(
+            result,
+            synthesizer_cli,
+            None,
+            None,
+            None,
+            timeout,
+            access_mode,
+        )
+        .await
+    }
+
+    /// Generate a synthesis with optional model, effort, and provider overrides.
+    pub async fn generate_synthesis_with_options(
+        result: &DebateResult,
+        synthesizer_cli: &str,
+        model: Option<&str>,
+        effort: Option<EffortLevel>,
+        provider: Option<&str>,
         timeout: u64,
         access_mode: AccessMode,
     ) -> anyhow::Result<Synthesis> {
@@ -422,24 +514,38 @@ Respond with JSON in this exact format:
         );
 
         // Get the synthesizer invoker
-        let invoker = get_invoker(synthesizer_cli).ok_or_else(|| {
+        let config = ConfigManager::new().unwrap_or_else(|e| {
+            eprintln!("Warning: failed to load config.toml: {e}");
+            ConfigManager::default()
+        });
+        let invoker = get_invoker_with_config(synthesizer_cli, &config).ok_or_else(|| {
             anyhow::anyhow!(
-                "Synthesizer CLI '{}' not found. Use claude, codex, gemini, or an installed plugin.",
+                "Synthesizer CLI '{}' not found. Use claude, codex, agy, opencode, pi, or an installed plugin.",
                 synthesizer_cli
             )
         })?;
 
         if !invoker.is_available() {
             return Err(anyhow::anyhow!(
-                "Synthesizer CLI '{}' is not available in PATH.",
+                "Synthesizer CLI '{}' is not available.",
                 synthesizer_cli
             ));
         }
 
         eprintln!("Generating synthesis with {}...", synthesizer_cli);
-        let response = invoker
-            .invoke(&synthesis_prompt, timeout, access_mode, None)
-            .await?;
+        let req = InvocationRequest {
+            prompt: &synthesis_prompt,
+            timeout,
+            access_mode,
+            model,
+            effort,
+            provider,
+            images: &[],
+            json_schema: None,
+            model_source: model.map(|_| "explicit"),
+            effort_source: effort.map(|_| "explicit"),
+        };
+        let response = invoker.invoke_request(&req).await.into_text()?;
 
         // Parse the JSON from the response
         Self::parse_synthesis_response(&response)
@@ -470,7 +576,7 @@ Respond with JSON in this exact format:
         })
     }
 
-    /// Run a debate with default participants (Claude, Codex, Gemini without personas)
+    /// Run a debate with default participants (Claude, Codex, agy without personas)
     pub async fn run_debate(
         topic: &str,
         num_rounds: usize,
@@ -480,7 +586,7 @@ Respond with JSON in this exact format:
         let participants = vec![
             Participant::new("claude".to_string(), None),
             Participant::new("codex".to_string(), None),
-            Participant::new("gemini".to_string(), None),
+            Participant::new("agy".to_string(), None),
         ];
 
         Self::run_debate_with_participants(topic, participants, num_rounds, timeout, access_mode)
@@ -772,5 +878,63 @@ mod tests {
         let response = round_response(&participant, report);
         assert!(response.response.contains("TimedOut"));
         assert!(!response.invocation.unwrap().is_success());
+    }
+
+    #[test]
+    fn build_round_context_excludes_failed_invocations_and_keeps_legacy() {
+        let prev = vec![
+            RoundResponse {
+                cli: "legacy".into(),
+                persona: None,
+                response: "LEGACY VIEW".into(),
+                invocation: None,
+            },
+            RoundResponse {
+                cli: "ok-cli".into(),
+                persona: None,
+                response: "SUCCEEDED VIEW".into(),
+                invocation: Some(InvocationReport {
+                    outcome: InvocationOutcome::Succeeded,
+                    ..InvocationReport::unknown("ok-cli", None, AccessMode::ReadOnly)
+                }),
+            },
+            RoundResponse {
+                cli: "bad-cli".into(),
+                persona: None,
+                response: "FAILED VIEW".into(),
+                invocation: Some(InvocationReport {
+                    outcome: InvocationOutcome::Failed,
+                    ..InvocationReport::unknown("bad-cli", None, AccessMode::ReadOnly)
+                }),
+            },
+        ];
+        let ctx = build_round_context("topic", 2, Some(&prev));
+        assert!(ctx.contains("LEGACY VIEW"));
+        assert!(ctx.contains("SUCCEEDED VIEW"));
+        assert!(!ctx.contains("FAILED VIEW"));
+    }
+
+    #[test]
+    fn round_all_failed_distinguishes_mixed_and_all_failed() {
+        let ok = RoundResponse {
+            cli: "ok".into(),
+            persona: None,
+            response: "ok".into(),
+            invocation: Some(InvocationReport {
+                outcome: InvocationOutcome::Succeeded,
+                ..InvocationReport::unknown("ok", None, AccessMode::ReadOnly)
+            }),
+        };
+        let bad = RoundResponse {
+            cli: "bad".into(),
+            persona: None,
+            response: "bad".into(),
+            invocation: Some(InvocationReport {
+                outcome: InvocationOutcome::Failed,
+                ..InvocationReport::unknown("bad", None, AccessMode::ReadOnly)
+            }),
+        };
+        assert!(!round_all_failed(&[ok, bad.clone()]));
+        assert!(round_all_failed(&[bad]));
     }
 }

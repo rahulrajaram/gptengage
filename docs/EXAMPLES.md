@@ -1111,3 +1111,20 @@ This makes at most four direct invocations and leaves private inspection state.
 Add `--show-dialogue` only when you want model-authored Q/A printed. This command
 does not implement automatic resume or the advanced grilling skill's lattice and
 closing-debate semantics; the host owns evidence review and the final recommendation.
+
+For evidence work that needs separate specialists, add `--factory` with the
+allowed specialist backends. The respondent declares one bounded wave as a
+fenced `gptengage-wave` JSON block; gptengage dispatches the tasks concurrently,
+returns the reports only to the respondent, and records the reconciliation:
+
+```bash
+gptengage grill "Review the proposed migration" \
+  --griller codex --respondent claude \
+  --griller-instructions ./griller.txt --respondent-instructions ./respondent.txt \
+  --exchanges 1 --timeout 300 --run-dir ./migration-factory-private \
+  --factory --specialist-backend codex,opencode \
+  --max-specialists 6 --wave-deadline 600
+```
+
+A malformed, over-limit or out-of-allowlist declaration dispatches no
+specialists; the respondent is asked to reconcile the refusal instead.
