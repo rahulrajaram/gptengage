@@ -35,11 +35,12 @@ pub struct SessionManager {
 impl SessionManager {
     pub fn new() -> Result<Self> {
         let config_dir = crate::config::ConfigManager::get_config_dir()?;
-        let sessions_dir = config_dir.join("sessions");
+        Self::with_dir(config_dir.join("sessions"))
+    }
 
-        // Create sessions directory if it doesn't exist
+    /// Create a `SessionManager` backed by an explicit directory.
+    pub fn with_dir(sessions_dir: PathBuf) -> Result<Self> {
         std::fs::create_dir_all(&sessions_dir)?;
-
         Ok(SessionManager { sessions_dir })
     }
 
@@ -248,9 +249,15 @@ mod tests {
         assert!(SessionManager::validate_name("name.json").is_err());
     }
 
+    fn temp_manager() -> (tempfile::TempDir, SessionManager) {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = SessionManager::with_dir(dir.path().to_path_buf()).unwrap();
+        (dir, manager)
+    }
+
     #[test]
     fn test_create_session() {
-        let manager = SessionManager::new().unwrap();
+        let (_dir, manager) = temp_manager();
         let session = manager
             .create_session(
                 "test-session".to_string(),
@@ -267,7 +274,7 @@ mod tests {
 
     #[test]
     fn test_add_turn() {
-        let manager = SessionManager::new().unwrap();
+        let (_dir, manager) = temp_manager();
         let mut session = manager
             .create_session(
                 "test-session".to_string(),
@@ -293,7 +300,7 @@ mod tests {
 
     #[test]
     fn test_build_prompt_with_empty_history() {
-        let manager = SessionManager::new().unwrap();
+        let (_dir, manager) = temp_manager();
         let session = manager
             .create_session(
                 "test-session".to_string(),
@@ -308,7 +315,7 @@ mod tests {
 
     #[test]
     fn test_build_prompt_with_history() {
-        let manager = SessionManager::new().unwrap();
+        let (_dir, manager) = temp_manager();
         let mut session = manager
             .create_session(
                 "test-session".to_string(),
@@ -351,7 +358,7 @@ mod tests {
 
     #[test]
     fn test_prompt_injection_multiple_turns() {
-        let manager = SessionManager::new().unwrap();
+        let (_dir, manager) = temp_manager();
         let mut session = manager
             .create_session(
                 "test".to_string(),

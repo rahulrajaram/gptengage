@@ -1,6 +1,7 @@
 //! Ideation orchestrator - Generates divergent idea trees from a seed
 
-use crate::invokers::{get_invoker, AccessMode};
+use crate::config::ConfigManager;
+use crate::invokers::{get_invoker_with_config, AccessMode, EffortLevel, InvocationRequest};
 use serde::{Deserialize, Serialize};
 use tokio::task;
 
@@ -22,12 +23,22 @@ pub struct IdeaNode {
     pub children: Vec<IdeaNode>,
 }
 
+/// Recorded expansion failure so partial trees are never silently disguised as complete.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IdeationError {
+    pub parent_id: String,
+    pub level: u8,
+    pub error: String,
+}
+
 /// Result of an ideation session
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IdeationResult {
     pub seed: String,
     pub sigma: f32,
     pub ideas: Vec<IdeaNode>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<IdeationError>,
 }
 
 /// Raw idea parsed from LLM JSON response
@@ -114,11 +125,11 @@ fn get_sigma_config(sigma: f32) -> SigmaConfig {
     }
 }
 
-/// Validate that sigma is within allowed bounds
+/// Validate that sigma is within allowed bounds (0.0 is allowed for minimal variation).
 pub fn validate_sigma(sigma: f32, force: bool) -> anyhow::Result<()> {
-    if sigma <= 0.0 {
+    if sigma < 0.0 || !sigma.is_finite() {
         return Err(anyhow::anyhow!(
-            "Invalid sigma value: {}. Must be greater than 0.",
+            "Invalid sigma value: {}. Must be a finite number >= 0.0.",
             sigma
         ));
     }
@@ -305,19 +316,45 @@ pub async fn generate_l1(
     timeout: u64,
     access_mode: AccessMode,
 ) -> anyhow::Result<Vec<IdeaNode>> {
-    let invoker = get_invoker(cli).ok_or_else(|| {
+    generate_l1_with_options(seed, sigma, cli, None, None, timeout, access_mode).await
+}
+
+/// Generate Level 1 ideas from a seed with optional model/effort overrides.
+pub async fn generate_l1_with_options(
+    seed: &str,
+    sigma: f32,
+    cli: &str,
+    model: Option<&str>,
+    effort: Option<EffortLevel>,
+    timeout: u64,
+    access_mode: AccessMode,
+) -> anyhow::Result<Vec<IdeaNode>> {
+    let config = ConfigManager::new().unwrap_or_default();
+    let invoker = get_invoker_with_config(cli, &config).ok_or_else(|| {
         anyhow::anyhow!(
-            "CLI '{}' not found. Use claude, codex, gemini, or an installed plugin.",
+            "CLI '{}' not found. Use claude, codex, agy, opencode, pi, or an installed plugin.",
             cli
         )
     })?;
 
     if !invoker.is_available() {
-        return Err(anyhow::anyhow!("CLI '{}' is not available in PATH.", cli));
+        return Err(anyhow::anyhow!("CLI '{}' is not available.", cli));
     }
 
     let prompt = build_l1_prompt(seed, sigma);
-    let response = invoker.invoke(&prompt, timeout, access_mode, None).await?;
+    let req = InvocationRequest {
+        prompt: &prompt,
+        timeout,
+        access_mode,
+        model,
+        effort,
+        provider: None,
+        images: &[],
+        json_schema: None,
+        model_source: model.map(|_| "explicit"),
+        effort_source: effort.map(|_| "explicit"),
+    };
+    let response = invoker.invoke_request(&req).await.into_text()?;
     parse_ideas_response(&response, "")
 }
 
@@ -347,6 +384,113 @@ fn find_node_mut<'a>(ideas: &'a mut [IdeaNode], id: &str) -> Option<&'a mut Idea
     None
 }
 
+/// Shared parameters for ideation tree expansion calls.
+pub struct ExpandSpec<'a> {
+    pub sigma: f32,
+    pub cli: &'a str,
+    pub model: Option<&'a str>,
+    pub effort: Option<EffortLevel>,
+    pub timeout: u64,
+    pub access_mode: AccessMode,
+}
+
+async fn expand_nodes(
+    targets: Vec<(String, String)>,
+    siblings: &str,
+    spec: &ExpandSpec<'_>,
+) -> Vec<(String, Result<Vec<IdeaNode>, String>)> {
+    let config = ConfigManager::new().unwrap_or_default();
+    let parent_ids: Vec<String> = targets.iter().map(|(id, _)| id.clone()).collect();
+    let tasks: Vec<_> = targets
+        .into_iter()
+        .map(|(id_prefix, parent_desc)| {
+            let siblings = siblings.to_string();
+            let cli_name = spec.cli.to_string();
+            let model = spec.model.map(str::to_owned);
+            let effort = spec.effort;
+            let sigma = spec.sigma;
+            let timeout = spec.timeout;
+            let access_mode = spec.access_mode;
+            let cfg = config.clone();
+            let id_for_err = id_prefix.clone();
+            task::spawn(async move {
+                let res = async {
+                    let invoker = get_invoker_with_config(&cli_name, &cfg)
+                        .ok_or_else(|| anyhow::anyhow!("CLI '{}' not found.", cli_name))?;
+                    let prompt = build_l2_prompt(&parent_desc, sigma, &siblings);
+                    let req = InvocationRequest {
+                        prompt: &prompt,
+                        timeout,
+                        access_mode,
+                        model: model.as_deref(),
+                        effort,
+                        provider: None,
+                        images: &[],
+                        json_schema: None,
+                        model_source: model.as_deref().map(|_| "explicit"),
+                        effort_source: effort.map(|_| "explicit"),
+                    };
+                    let response = invoker.invoke_request(&req).await.into_text()?;
+                    parse_ideas_response(&response, &id_prefix)
+                }
+                .await
+                .map_err(|e| e.to_string());
+                (id_for_err, res)
+            })
+        })
+        .collect();
+    futures::future::join_all(tasks)
+        .await
+        .into_iter()
+        .zip(parent_ids)
+        .map(|(joined, id)| match joined {
+            Ok(pair) => pair,
+            Err(e) => (id, Err(format!("task panicked: {e}"))),
+        })
+        .collect()
+}
+
+/// Expand all leaf nodes one level deeper (in parallel) and return any failures.
+pub async fn expand_leaves_with_options(
+    ideas: &mut [IdeaNode],
+    level: u8,
+    spec: &ExpandSpec<'_>,
+) -> Vec<IdeationError> {
+    let leaves = collect_leaves(ideas);
+    if leaves.is_empty() {
+        return Vec::new();
+    }
+
+    let sibling_summaries: String = leaves
+        .iter()
+        .map(|(id, desc)| format!("- [{}] {}", id, desc))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let mut errors = Vec::new();
+    for (id, result) in expand_nodes(leaves, &sibling_summaries, spec).await {
+        match result {
+            Ok(children) => {
+                if let Some(node) = find_node_mut(ideas, &id) {
+                    node.children = children;
+                }
+            }
+            Err(error) => {
+                eprintln!(
+                    "Warning: level {} expansion failed for {}: {}",
+                    level, id, error
+                );
+                errors.push(IdeationError {
+                    parent_id: id,
+                    level,
+                    error,
+                });
+            }
+        }
+    }
+    errors
+}
+
 /// Expand all leaf nodes one level deeper (in parallel)
 pub async fn expand_leaves(
     ideas: &mut [IdeaNode],
@@ -355,57 +499,66 @@ pub async fn expand_leaves(
     timeout: u64,
     access_mode: AccessMode,
 ) -> anyhow::Result<()> {
-    let leaves = collect_leaves(ideas);
-    if leaves.is_empty() {
-        return Ok(());
+    let spec = ExpandSpec {
+        sigma,
+        cli,
+        model: None,
+        effort: None,
+        timeout,
+        access_mode,
+    };
+    let errors = expand_leaves_with_options(ideas, 3, &spec).await;
+    if !errors.is_empty() {
+        anyhow::bail!(
+            "Failed to expand {} leaf node(s): {}",
+            errors.len(),
+            errors
+                .iter()
+                .map(|e| format!("{}: {}", e.parent_id, e.error))
+                .collect::<Vec<_>>()
+                .join("; ")
+        );
     }
+    Ok(())
+}
 
-    // Build sibling summaries from all leaves
-    let sibling_summaries: String = leaves
+/// Generate Level 2 ideas for selected L1 nodes (in parallel) and return any failures.
+pub async fn generate_l2_with_options(
+    l1_ideas: &mut [IdeaNode],
+    selected_indices: &[usize],
+    spec: &ExpandSpec<'_>,
+) -> Vec<IdeationError> {
+    let sibling_summaries: String = l1_ideas
         .iter()
-        .map(|(id, desc)| format!("- [{}] {}", id, desc))
+        .map(|idea| format!("- {} ({})", idea.title, idea.axis))
         .collect::<Vec<_>>()
         .join("\n");
+    let targets: Vec<(String, String)> = selected_indices
+        .iter()
+        .map(|&idx| (l1_ideas[idx].id.clone(), l1_ideas[idx].description.clone()))
+        .collect();
 
-    let mut tasks = Vec::new();
-    for (id, description) in &leaves {
-        let parent_desc = description.clone();
-        let id_prefix = id.clone();
-        let siblings = sibling_summaries.clone();
-        let cli_name = cli.to_string();
-
-        let task_handle = task::spawn(async move {
-            let invoker = get_invoker(&cli_name)
-                .ok_or_else(|| anyhow::anyhow!("CLI '{}' not found.", cli_name))?;
-
-            let prompt = build_l2_prompt(&parent_desc, sigma, &siblings);
-            let response = invoker.invoke(&prompt, timeout, access_mode, None).await?;
-            let children = parse_ideas_response(&response, &id_prefix)?;
-            Ok::<(String, Vec<IdeaNode>), anyhow::Error>((id_prefix, children))
-        });
-
-        tasks.push(task_handle);
-    }
-
-    let results = futures::future::join_all(tasks).await;
-
-    for result in results {
+    let mut errors = Vec::new();
+    for ((id, result), &idx) in expand_nodes(targets, &sibling_summaries, spec)
+        .await
+        .into_iter()
+        .zip(selected_indices)
+    {
         match result {
-            Ok(Ok((id, children))) => {
-                if let Some(node) = find_node_mut(ideas, &id) {
-                    node.children = children;
-                }
+            Ok(children) => {
+                l1_ideas[idx].children = children;
             }
-            Ok(Err(e)) => {
-                eprintln!("Warning: expansion failed: {}", e);
-            }
-            Err(e) => {
-                eprintln!("Warning: expansion task panicked: {}", e);
+            Err(error) => {
+                eprintln!("Warning: L2 generation failed for {}: {}", id, error);
+                errors.push(IdeationError {
+                    parent_id: id,
+                    level: 2,
+                    error,
+                });
             }
         }
     }
-
-    Ok(())
+    errors
 }
 
 /// Generate Level 2 ideas for selected L1 nodes (in parallel)
@@ -417,53 +570,26 @@ pub async fn generate_l2(
     timeout: u64,
     access_mode: AccessMode,
 ) -> anyhow::Result<()> {
-    // Build sibling summaries (all L1 idea titles)
-    let sibling_summaries: String = l1_ideas
-        .iter()
-        .map(|idea| format!("- {} ({})", idea.title, idea.axis))
-        .collect::<Vec<_>>()
-        .join("\n");
-
-    // Spawn parallel tasks for each selected L1 idea
-    let mut tasks = Vec::new();
-
-    for &idx in selected_indices {
-        let idea = &l1_ideas[idx];
-        let parent_desc = idea.description.clone();
-        let id_prefix = idea.id.clone();
-        let siblings = sibling_summaries.clone();
-        let cli_name = cli.to_string();
-
-        let task_handle = task::spawn(async move {
-            let invoker = get_invoker(&cli_name)
-                .ok_or_else(|| anyhow::anyhow!("CLI '{}' not found.", cli_name))?;
-
-            let prompt = build_l2_prompt(&parent_desc, sigma, &siblings);
-            let response = invoker.invoke(&prompt, timeout, access_mode, None).await?;
-            let children = parse_ideas_response(&response, &id_prefix)?;
-            Ok::<(usize, Vec<IdeaNode>), anyhow::Error>((idx, children))
-        });
-
-        tasks.push(task_handle);
+    let spec = ExpandSpec {
+        sigma,
+        cli,
+        model: None,
+        effort: None,
+        timeout,
+        access_mode,
+    };
+    let errors = generate_l2_with_options(l1_ideas, selected_indices, &spec).await;
+    if !errors.is_empty() {
+        anyhow::bail!(
+            "Failed to expand {} L1 node(s): {}",
+            errors.len(),
+            errors
+                .iter()
+                .map(|e| format!("{}: {}", e.parent_id, e.error))
+                .collect::<Vec<_>>()
+                .join("; ")
+        );
     }
-
-    // Collect results
-    let results = futures::future::join_all(tasks).await;
-
-    for result in results {
-        match result {
-            Ok(Ok((idx, children))) => {
-                l1_ideas[idx].children = children;
-            }
-            Ok(Err(e)) => {
-                eprintln!("Warning: L2 generation failed: {}", e);
-            }
-            Err(e) => {
-                eprintln!("Warning: L2 task panicked: {}", e);
-            }
-        }
-    }
-
     Ok(())
 }
 
@@ -487,8 +613,9 @@ mod tests {
 
     #[test]
     fn test_validate_sigma_invalid() {
-        assert!(validate_sigma(0.0, false).is_err());
+        assert!(validate_sigma(0.0, false).is_ok());
         assert!(validate_sigma(-1.0, false).is_err());
+        assert!(validate_sigma(f32::NAN, false).is_err());
         // Above 3.0 requires force
         assert!(validate_sigma(3.5, false).is_err());
         assert!(validate_sigma(5.0, false).is_err());
@@ -499,8 +626,9 @@ mod tests {
         // --force bypasses the 3.0 limit
         assert!(validate_sigma(5.0, true).is_ok());
         assert!(validate_sigma(10.0, true).is_ok());
-        // --force does NOT bypass the <=0 check
-        assert!(validate_sigma(0.0, true).is_err());
+        // --force does NOT bypass the <0 check
+        assert!(validate_sigma(0.0, true).is_ok());
+        assert!(validate_sigma(-0.1, true).is_err());
     }
 
     #[test]
@@ -580,6 +708,7 @@ mod tests {
                 deviation_rationale: "Rationale".to_string(),
                 children: vec![],
             }],
+            errors: vec![],
         };
         let json = serde_json::to_string(&result).unwrap();
         let deserialized: IdeationResult = serde_json::from_str(&json).unwrap();

@@ -1,6 +1,6 @@
 # GPT Engage
 
-GPT Engage is a command-line orchestrator for multi-AI debates. It runs structured debates between Claude, Codex, Gemini, and any CLI-based LLM. Debate participants run in parallel; bounded grilling alternates a griller and respondent. Invocation reports preserve observed process outcomes without inventing backend identity or usage.
+GPT Engage is a command-line orchestrator for multi-AI debates. It runs structured debates between Claude, Codex, Gemini, and any CLI-based LLM. Debate participants run in parallel; bounded grilling alternates a griller and respondent, and factory grilling dispatches respondent-declared specialist waves. Invocation reports preserve observed process outcomes without inventing backend identity or usage.
 
 ## Overview
 
@@ -9,6 +9,7 @@ GPT Engage solves a specific problem: getting multiple AI perspectives on a sing
 **Key capabilities:**
 
 - **Multi-AI debates** - Run Claude, Codex, and Gemini against the same prompt in parallel
+- **[Swarm](docs/SWARM_RFC.md)** - Plan mixed-CLI fanout, inspect a durable run manifest and opt into bounded foreground execution
 - **Multi-instance debates** - Spawn multiple instances of the same LLM to leverage nondeterminism
 - **Debate templates** - Use pre-configured scenarios for code review, architecture decisions, and security audits
 - **Synthesis generation** - Automatically generate conclusions that summarize consensus and disagreements
@@ -32,6 +33,12 @@ gptengage grill "Stress-test this proposal" \
   --griller codex --respondent claude \
   --griller-instructions griller.txt --respondent-instructions respondent.txt \
   --run-dir ./new-private-run --exchanges 3 --timeout 120
+
+gptengage grill "Stress-test this proposal" \
+  --griller codex --respondent claude \
+  --griller-instructions griller.txt --respondent-instructions respondent.txt \
+  --run-dir ./new-private-run --exchanges 1 --timeout 300 \
+  --factory --specialist-backend claude,codex --max-specialists 8 --wave-deadline 600
 ```
 
 Role files supply question/evidence policy; the runtime enforces alternating
@@ -47,8 +54,22 @@ text before sharing. Private artifacts contain instructions, prompts, dialogue a
 process diagnostics. They are separate from named sessions and are never created
 implicitly by ordinary `invoke`.
 
+Factory mode (`--factory`) lets one respondent answer declare a bounded specialist
+wave. The respondent emits a fenced `gptengage-wave` JSON block naming tasks; the
+runtime validates it against `--max-specialists` and the `--specialist-backend`
+allowlist, dispatches the tasks concurrently under `--wave-deadline`, and returns
+the reports only to the respondent for one reconciliation answer. Task ids,
+backends and outcomes are public; specialist output stays private unless
+`--show-dialogue` is passed (declared task text and the draft answer always
+stay in the private checkpoints). Malformed,
+over-limit or out-of-allowlist declarations dispatch nothing and are reconciled
+with an explicit refusal. Wave declarations are model-authored and are not
+semantically validated; a wave is attempted at most once per respondent turn.
+
 Bounds cover at most `2 * exchanges` direct calls and each invocation's timeout,
-plus cleanup/persistence. They are not hard token, nested-tool or spend caps.
+plus cleanup/persistence; factory mode covers at most
+`exchanges * (3 + max_specialists)` direct calls and one wave deadline per wave.
+They are not hard token, nested-tool or spend caps.
 Read-only access is requested from adapters, not independently verified. This
 first runtime has no lattice/gradient scheduler, semantic question validation or
 cross-model reliability guarantee. Private checkpoint persistence currently requires
@@ -1038,17 +1059,25 @@ fi
 
 ### Claude Code
 
-GPT Engage invokes Claude with:
+Claude runs in a private interactive tmux session for each call. Install tmux,
+Claude Code, and a GPTQueue build with request protocol v1. Configure Claude's
+GPTQueue MCP server to register automatically using `GPTQ_AGENT_NAME`. The
+CLI and MCP server must use the same Redis instance and support v1 replies.
+Complete Claude sign-in and workspace trust interactively before invoking it.
 
-```bash
-claude -p --tools Read --allowed-tools Read
+Set the CLI location in `config.toml` if needed.
+
+```toml
+[backends.claude]
+gptqueue_binary = "/path/to/gptqueue"
 ```
 
-With `--write` flag:
-
-```bash
-claude -p
-```
+The config value takes precedence over `GPTQUEUE_BIN`, then `gptqueue` on
+PATH. GPT Engage waits for the new mailbox's live registration before sending
+the prompt. The default read-only mode limits built-in tools to Read. Both
+modes allow the GPTQueue claim, reply and acknowledgement tools. Use
+`--write` for the workspace-write mode. The timeout includes startup and
+reply time. Completion, failure or cancellation closes the private session.
 
 ### Codex CLI
 
@@ -1078,7 +1107,7 @@ Gemini typically requires longer timeouts. Use `--timeout 180` for complex promp
 
 | Path | Purpose |
 |------|---------|
-| `~/.gptengage/config.json` | Configuration file |
+| `~/.gptengage/config.toml` | Configuration file (legacy `config.json` fallback) |
 | `~/.gptengage/sessions/` | Session storage |
 | `~/.gptengage/plugins/` | Custom CLI plugins |
 | `~/.gptengage/templates/` | User-defined templates |

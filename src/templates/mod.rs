@@ -31,7 +31,7 @@ pub struct DebateTemplate {
 /// A participant defined in a template
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TemplateParticipant {
-    /// CLI to use (claude, codex, gemini, or plugin name)
+    /// CLI to use (claude, codex, agy, opencode, pi, or plugin name)
     pub cli: String,
     /// Persona name
     pub persona: String,
@@ -71,8 +71,12 @@ pub struct TemplateManager {
 impl TemplateManager {
     /// Create a new TemplateManager with built-in templates and user templates
     pub fn new() -> Result<Self> {
+        Self::with_user_dir(Self::get_templates_dir()?)
+    }
+
+    /// Create a `TemplateManager` loading user templates from an explicit directory.
+    pub fn with_user_dir(user_templates_dir: PathBuf) -> Result<Self> {
         let builtin_templates = get_builtin_templates();
-        let user_templates_dir = Self::get_templates_dir()?;
 
         let mut manager = Self {
             builtin_templates,
@@ -279,14 +283,16 @@ mod tests {
 
     #[test]
     fn test_template_manager_has_builtin_templates() {
-        let manager = TemplateManager::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let manager = TemplateManager::with_user_dir(dir.path().to_path_buf()).unwrap();
         let templates = manager.list_templates();
         assert!(!templates.is_empty());
     }
 
     #[test]
     fn test_get_builtin_template() {
-        let manager = TemplateManager::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let manager = TemplateManager::with_user_dir(dir.path().to_path_buf()).unwrap();
         let template = manager.get_template("code-review");
         assert!(template.is_some());
     }

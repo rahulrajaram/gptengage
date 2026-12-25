@@ -24,6 +24,35 @@ impl Drop for RawModeGuard {
     }
 }
 
+/// Apply a key event to the pager scroll offset. Returns `None` on quit keys.
+fn apply_key_event(
+    key: KeyEvent,
+    offset: usize,
+    line_count: usize,
+    visible: usize,
+) -> Option<usize> {
+    let next = match key.code {
+        KeyCode::Char('q') | KeyCode::Esc => return None,
+        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => return None,
+        KeyCode::Down | KeyCode::Char('j') => {
+            if offset + visible < line_count {
+                offset + 1
+            } else {
+                offset
+            }
+        }
+        KeyCode::Up | KeyCode::Char('k') => offset.saturating_sub(1),
+        KeyCode::PageDown | KeyCode::Char(' ') => offset
+            .saturating_add(visible)
+            .min(line_count.saturating_sub(visible)),
+        KeyCode::PageUp => offset.saturating_sub(visible),
+        KeyCode::Home | KeyCode::Char('g') => 0,
+        KeyCode::End | KeyCode::Char('G') => line_count.saturating_sub(visible),
+        _ => offset,
+    };
+    Some(next)
+}
+
 /// Run an interactive pager over the given content string.
 ///
 /// Enters the alternate screen, displays the content with scroll support,
@@ -44,53 +73,13 @@ pub fn run_pager(content: &str) -> anyhow::Result<()> {
         draw_page(&mut stdout, &lines, offset, cols as usize, rows as usize)?;
 
         match event::read()? {
-            Event::Key(KeyEvent {
-                code, modifiers, ..
-            }) => match code {
-                // Quit
-                KeyCode::Char('q') | KeyCode::Esc => break,
-                KeyCode::Char('c') if modifiers.contains(KeyModifiers::CONTROL) => break,
-
-                // Down one line
-                KeyCode::Down | KeyCode::Char('j') => {
-                    let visible = visible_rows(rows as usize);
-                    if offset + visible < lines.len() {
-                        offset += 1;
-                    }
+            Event::Key(key) => {
+                let visible = visible_rows(rows as usize);
+                match apply_key_event(key, offset, lines.len(), visible) {
+                    Some(next) => offset = next,
+                    None => break,
                 }
-
-                // Up one line
-                KeyCode::Up | KeyCode::Char('k') => {
-                    offset = offset.saturating_sub(1);
-                }
-
-                // Page down
-                KeyCode::PageDown | KeyCode::Char(' ') => {
-                    let visible = visible_rows(rows as usize);
-                    offset = offset
-                        .saturating_add(visible)
-                        .min(lines.len().saturating_sub(visible));
-                }
-
-                // Page up
-                KeyCode::PageUp => {
-                    let visible = visible_rows(rows as usize);
-                    offset = offset.saturating_sub(visible);
-                }
-
-                // Home / g
-                KeyCode::Home | KeyCode::Char('g') => {
-                    offset = 0;
-                }
-
-                // End / G
-                KeyCode::End | KeyCode::Char('G') => {
-                    let visible = visible_rows(rows as usize);
-                    offset = lines.len().saturating_sub(visible);
-                }
-
-                _ => {}
-            },
+            }
             Event::Resize(new_cols, new_rows) => {
                 cols = new_cols;
                 rows = new_rows;
@@ -133,15 +122,10 @@ fn draw_page(
         terminal::Clear(ClearType::All)
     )?;
 
-    // Draw content lines
+    // Draw content lines (char-safe truncation avoids panics on multi-byte UTF-8)
     for line in lines.iter().take(end).skip(offset) {
-        // Truncate lines wider than the terminal (ANSI codes may make this imprecise,
-        // but it prevents wrapping artifacts for most cases)
-        if line.len() > cols {
-            write!(stdout, "{}\r\n", &line[..cols])?;
-        } else {
-            write!(stdout, "{}\r\n", line)?;
-        }
+        let truncated: String = line.chars().take(cols).collect();
+        write!(stdout, "{}\r\n", truncated)?;
     }
 
     // Fill remaining rows with blank lines
@@ -157,17 +141,50 @@ fn draw_page(
         end,
         lines.len()
     );
-    // Dim attribute
-    write!(
-        stdout,
-        "\x1b[2m{}\x1b[0m",
-        if status.len() > cols {
-            &status[..cols]
-        } else {
-            &status
-        }
-    )?;
+    let status_truncated: String = status.chars().take(cols).collect();
+    write!(stdout, "\x1b[2m{}\x1b[0m", status_truncated)?;
 
     stdout.flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn quit_keys_return_none() {
+        assert_eq!(apply_key_event(key(KeyCode::Char('q')), 0, 20, 5), None);
+        assert_eq!(apply_key_event(key(KeyCode::Esc), 3, 20, 5), None);
+        assert_eq!(
+            apply_key_event(
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                3,
+                20,
+                5
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn navigation_keys_respect_bounds_and_empty_content() {
+        assert_eq!(apply_key_event(key(KeyCode::Down), 0, 10, 5), Some(1));
+        assert_eq!(apply_key_event(key(KeyCode::Char('j')), 5, 10, 5), Some(5));
+        assert_eq!(apply_key_event(key(KeyCode::Up), 0, 10, 5), Some(0));
+        assert_eq!(apply_key_event(key(KeyCode::Char('k')), 3, 10, 5), Some(2));
+        assert_eq!(apply_key_event(key(KeyCode::PageDown), 0, 10, 4), Some(4));
+        assert_eq!(apply_key_event(key(KeyCode::Char(' ')), 4, 10, 4), Some(6));
+        assert_eq!(apply_key_event(key(KeyCode::PageUp), 2, 10, 4), Some(0));
+        assert_eq!(apply_key_event(key(KeyCode::Home), 5, 10, 4), Some(0));
+        assert_eq!(apply_key_event(key(KeyCode::Char('g')), 5, 10, 4), Some(0));
+        assert_eq!(apply_key_event(key(KeyCode::End), 0, 10, 4), Some(6));
+        assert_eq!(apply_key_event(key(KeyCode::Char('G')), 0, 0, 4), Some(0));
+        assert_eq!(apply_key_event(key(KeyCode::Down), 0, 0, 4), Some(0));
+        assert_eq!(apply_key_event(key(KeyCode::Char('c')), 3, 10, 4), Some(3));
+    }
 }
